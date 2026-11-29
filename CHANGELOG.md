@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.0
 
 - Work is the default for a spark with `steps`. Zed and other ACP clients
   see the task checklist, command output and edits. Work applies

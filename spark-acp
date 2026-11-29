@@ -21,7 +21,7 @@ import threading
 from collections import deque
 from urllib.parse import unquote, urlsplit
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 PROTOCOL = 1
 GRACE = 5                   # seconds a cancelled spark has to read `quit`
 OUT_MAX = 64 * 1024         # the output one tool call shows (its tail)
