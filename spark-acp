@@ -1,26 +1,12 @@
 #!/usr/bin/env python3
-# spark-acp -- spark do, driven by an ACP client (Toad, Zed, any other).
+# spark-acp -- spark in an ACP client (Toad, Zed, any other).
 #
-# An agent for the Agent Client Protocol, version 1: JSON-RPC 2.0, one
-# message per line on stdin and stdout, logs on stderr. The client sends
-# a goal; spark-acp runs `spark do --porcelain [--sandbox] <goal>` in the
-# session's directory and turns spark's JSON Lines (contract 15) into
-# ACP: every proposed command is a tool call the person allows or skips,
-# its output streams into that call, a sandboxed run ends in one review
-# (the diffs) the person accepts or discards.
-#
-#   ask       the default mode: you allow or skip every command
-#   sandbox   the commands run in a sandboxed copy of the directory; you
-#             accept or discard the changes once, at the end
-#
-# spark decides what is safe, never this file: outside the sandbox a
-# step that can destroy data (or whose effect cannot be read from its
-# line) is refused by spark itself -- there is no `yes` over a pipe;
-# inside the sandbox it runs in the copy, and the diff is the gate. An
-# Accept applies the changes (a client that approves by itself accepts
-# without you). spark-acp starts nothing but spark: the MCP servers a
-# client offers are ignored, never launched. It never speaks HTTP and
-# never imports spark; stdout carries ACP messages and nothing else.
+# Work uses spark steps (contract 16) to answer or plan, and spark do
+# (contract 15) to carry out the tasks in sandboxed copies. Only a full
+# review of ordinary text diffs can apply automatically. Ask asks before
+# commands; Sandbox asks about the final review. spark enforces its own
+# sandbox and apply rules. Client-supplied MCP servers are never started.
+# ACP v1 JSON-RPC messages use stdout exclusively.
 #
 # python3 stdlib, 3.9 or newer. Needs spark 1.47 or newer.
 
@@ -33,8 +19,9 @@ import subprocess
 import sys
 import threading
 from collections import deque
+from urllib.parse import unquote, urlsplit
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 PROTOCOL = 1
 GRACE = 5                   # seconds a cancelled spark has to read `quit`
 OUT_MAX = 64 * 1024         # the output one tool call shows (its tail)
@@ -46,10 +33,16 @@ NEED = ("spark-acp needs spark 1.47 or newer (spark do --porcelain) "
 MISSING = ("spark-acp needs spark on this machine (or SPARK_BIN) "
            "-- https://spark.forgewright.ai")
 MODES = [
+    ("work", "Work", "answer or plan the request, work in a sandbox, and apply ordinary text edits"),
     ("ask", "Ask", "one command at a time: you allow or skip each"),
     ("sandbox", "Sandbox", "commands run in a sandboxed copy of this "
      "directory; you accept or discard the changes once, at the end"),
 ]
+PROJECT_TASK = {"name": "project_task", "title": "Carry out one project task",
+                "description": "One distinct part of the user's request, in order. Give its goal in plain words; spark do proposes the commands.",
+                "inputSchema": {"type": "object", "properties": {"goal": {"type": "string"}},
+                                "required": ["goal"], "additionalProperties": False}}
+PLAN_MAX = 64 * 1024        # one bounded reply from spark steps, including any refusal
 RUN_SKIP = [{"optionId": "run", "name": "Run", "kind": "allow_once"},
             {"optionId": "skip", "name": "Skip", "kind": "reject_once"}]
 ACCEPT_DISCARD = [{"optionId": "accept", "name": "Accept", "kind": "allow_once"},
@@ -108,6 +101,8 @@ class Pending:
 class Client:
     def __init__(self):
         self.lock, self.next, self.waiting = threading.Lock(), 0, {}
+        self.named_plans = False
+        self.terminal_output = False
 
     def pending(self):
         with self.lock:
@@ -154,12 +149,13 @@ def block(text):
 # --- spark ------------------------------------------------------------------
 
 _spark = None                # a spark that speaks contract 15, once found
+_has_steps = False
 
 
 def find_spark():
     """(path, None) when this spark speaks contract 15, else (path, why).
     A spark found is kept: the probe runs once. Never called under a lock."""
-    global _spark
+    global _spark, _has_steps
     if _spark:
         return _spark, None
     path = os.environ.get("SPARK_BIN") or shutil.which("spark")
@@ -172,6 +168,12 @@ def find_spark():
         return path, MISSING
     if b"--porcelain" not in p.stdout:
         return path, NEED
+    try:
+        probe = subprocess.run([path, "steps", "-h"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, timeout=5)
+        _has_steps = probe.returncode == 0 and b"--about" in probe.stdout and b"spark steps" in probe.stdout
+    except (OSError, subprocess.SubprocessError):
+        _has_steps = False
     _spark = path
     return path, None
 
@@ -199,20 +201,22 @@ def line_of(status, what, marks):
 class Session:
     def __init__(self, cwd):
         self.id = "spark-" + secrets.token_hex(8)
-        self.cwd, self.mode = cwd, "ask"
+        self.available = MODES if _has_steps else MODES[1:]
+        self.cwd, self.mode = cwd, self.available[0][0]
+        self.recent = ""            # bounded context for the next Work prompt, in this session only
         self.lock = threading.Lock()
         self.turn = None            # the running Turn, one at a time
         self.turns = 0
 
     def modes(self):
         return {"currentModeId": self.mode,
-                "availableModes": [{"id": i, "name": n, "description": d} for i, n, d in MODES]}
+                "availableModes": [{"id": i, "name": n, "description": d} for i, n, d in self.available]}
 
     def config(self):
         return [{"id": "mode", "name": "Mode", "category": "mode", "type": "select",
                  "description": "how spark runs the commands it proposes",
                  "currentValue": self.mode,
-                 "options": [{"value": i, "name": n, "description": d} for i, n, d in MODES]}]
+                 "options": [{"value": i, "name": n, "description": d} for i, n, d in self.available]}]
 
     def cancel(self):
         with self.lock:
@@ -222,11 +226,16 @@ class Session:
 
 
 class Turn:
-    """One session/prompt: one `spark do --porcelain` from start to end."""
+    """One prompt, including its planner and command runs in Work mode."""
 
-    def __init__(self, session, goal):
-        self.s, self.goal = session, goal
-        self.sandbox = session.mode == "sandbox"
+    def __init__(self, session, goal, buffers, linked_files):
+        self.s, self.goal, self.buffers = session, goal, buffers
+        self.context = "\n\n".join("Attached text (%s):\n%s" % item for item in buffers)
+        self.linked_files = linked_files
+        self.work = session.mode == "work"
+        self.sandbox = self.work or session.mode == "sandbox"
+        self.planning = self.work
+        self.summary = ""
         self.lock = threading.Lock()
         self.cancelled, self.pending, self.proc, self.timer = False, None, None, None
         self.call = None            # the step whose rc has not come yet
@@ -234,6 +243,7 @@ class Turn:
         self.errs = deque(maxlen=6)  # spark's last stderr lines
         session.turns += 1
         self.tag = "%s-t%d" % (session.id, session.turns)
+        self.call_tag = self.tag
 
     # --- the child --------------------------------------------------------
     def tell(self, word):
@@ -253,7 +263,7 @@ class Turn:
             pend = self.pending
         if pend:
             pend.cancel()           # the waiting question answers `quit`
-        else:
+        elif not self.planning:
             self.tell("quit")       # read at the next wait
         # a spark busy thinking reads nothing: stop it after GRACE
         self.timer = threading.Timer(GRACE, self.stop)
@@ -294,23 +304,140 @@ class Turn:
         return None
 
     # --- the run ----------------------------------------------------------
-    def run(self):
-        spark, why = find_spark()
-        if why:
-            raise RpcError(-32603, why)
-        # `--`: whatever the goal's words, spark reads them as the goal
-        argv = [spark, "do", "--porcelain"] + (["--sandbox"] if self.sandbox else []) + ["--", self.goal]
+    def start(self, argv):
         with self.lock:             # a cancel comes before the child, or sees it
             if self.cancelled:
-                return "cancelled"
+                return False
             try:
                 self.proc = subprocess.Popen(argv, cwd=self.s.cwd, stdin=subprocess.PIPE,
                                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                              start_new_session=True)
             except OSError as e:
                 say(self.s.id, "spark did not start: %s" % e)
-                return "end_turn"
-        threading.Thread(target=self.pump_stderr, daemon=True).start()
+                return False
+        self.errs.clear()
+        self.reader = threading.Thread(target=self.pump_stderr, args=(self.proc.stderr,), daemon=True)
+        self.reader.start()
+        return True
+
+    def run(self):
+        spark, why = find_spark()
+        if why:
+            raise RpcError(-32603, why)
+        if not self.work:
+            return self.do(spark, self.with_context(self.goal))
+        if len(self.goal) + len(self.context) > 2000:  # spark steps' input budget
+            self.planning = False
+            return self.do(spark, self.with_context(self.goal))
+        goals = self.plan(spark)
+        if not goals or self.cancelled:
+            return "cancelled" if self.cancelled else "end_turn"
+        entries = [{"content": goal, "priority": "medium", "status": "pending"} for goal in goals]
+        self.show_plan(entries)
+        for index, entry in enumerate(entries, 1):
+            if self.cancelled:
+                return "cancelled"
+            entry["status"] = "in_progress"
+            self.show_plan(entries)
+            self.call_tag = "%s-p%d" % (self.tag, index)
+            reason = self.do(spark, self.with_context(entry["content"], self.summary))
+            entry["status"] = "completed" if self.task_done else "pending"
+            self.show_plan(entries)
+            if not self.task_done:
+                if not self.cancelled:
+                    say(self.s.id, "Stopped at step %d of %d." % (index, len(entries)))
+                return reason
+        return "end_turn"
+
+    def with_context(self, goal, previous=""):
+        if self.work and goal != self.goal:
+            goal += ("\n\nCarry out only the task above. Original request "
+                     "(context and constraints for this task):\n" + self.goal)
+        if self.context:
+            goal += "\n\n" + self.context
+        if previous:
+            goal += "\n\nPrevious step result (context):\n" + previous[:750]
+        return goal
+
+    def show_plan(self, entries):
+        if CLIENT.named_plans:
+            update(self.s.id, sessionUpdate="plan_update", plan={"type": "items", "planId": self.tag, "entries": entries})
+        else:
+            update(self.s.id, sessionUpdate="plan", entries=entries)
+
+    def plan(self, spark):
+        about = "\n".join(part for part in (self.context, self.s.recent) if part)[:2000 - len(self.goal)]
+        argv = [spark, "steps"] + (["--about", about] if about else []) + ["--", self.goal]
+        if not self.start(argv):
+            return []
+        try:
+            self.proc.stdin.write(json.dumps({"tools": [PROJECT_TASK]}).encode() + b"\n")
+            self.proc.stdin.close()
+        except BrokenPipeError:     # an older spark may exit without reading stdin
+            pass
+        raw = self.proc.stdout.read(PLAN_MAX + 1)
+        if len(raw) > PLAN_MAX:
+            self.stop()
+        try:
+            self.proc.wait(GRACE)
+        except subprocess.TimeoutExpired:
+            self.stop()
+        self.reader.join(timeout=1)
+        self.planning = False
+        if self.cancelled:
+            return []
+        if len(raw) > PLAN_MAX:
+            say(self.s.id, "spark steps returned a plan too large to use.")
+            return []
+        if self.proc.returncode:
+            detail = next((line for line in reversed(self.errs) if line.strip()), "")
+            say(self.s.id, "spark steps could not plan this request. " +
+                (detail or "Check that your spark provides 'spark steps -h'."))
+            return []
+        try:
+            reply = json.loads(raw)
+            answer, steps, refused = reply["answer"], reply["steps"], reply["refused"]
+            if (not isinstance(answer, str) or not isinstance(steps, list) or len(steps) > 8
+                    or not isinstance(refused, list) or not all(isinstance(r, str) for r in refused)):
+                raise ValueError
+            if refused:
+                say(self.s.id, "spark refused the plan: " + "\n".join(refused))
+                return []
+            if answer.strip() and steps:
+                raise ValueError
+            goals = []
+            for step in steps:
+                if step["name"] != PROJECT_TASK["name"] or set(step["arguments"]) != {"goal"}:
+                    raise ValueError
+                goal = step["arguments"]["goal"]
+                if not isinstance(goal, str) or not goal.strip() or "\x00" in goal or len(goal.encode("utf-8")) > 8192:
+                    raise ValueError
+                goals.append(goal.strip())
+        except (KeyError, TypeError, ValueError, RecursionError):
+            say(self.s.id, "spark steps returned an invalid plan. No steps ran.")
+            return []
+        if not goals:
+            if self.linked_files and answer.strip():
+                # A path alone gave the planner no contents to base an answer on.
+                # Let the sandbox read the saved file for this request.
+                return [self.goal]
+            self.summary = answer.strip() or "spark proposed no steps."
+            say(self.s.id, self.summary)
+        return goals
+
+    def do(self, spark, goal):
+        self.task_done = False
+        self.last_command_ok = False
+        self.discarded = False
+        self.summary = ""
+        self.reviewed = []
+        self.started_in_copy = False
+        if len(goal.encode("utf-8")) > 8192:
+            say(self.s.id, "The request is larger than spark do accepts. Attach a smaller selection or link the file.")
+            return "end_turn"
+        argv = [spark, "do", "--porcelain"] + (["--sandbox"] if self.sandbox else []) + ["--", goal]
+        if not self.start(argv):
+            return "cancelled" if self.cancelled else "end_turn"
         end = None
         while True:
             raw = self.proc.stdout.readline(LINE_MAX)
@@ -329,7 +456,11 @@ class Turn:
             kind = ev.get("ev")
             if kind == "start":
                 self.sandbox = bool(ev.get("sandbox"))
-            elif kind == "step":
+                self.started_in_copy = ev.get("sandbox") is True
+            if self.work and not self.started_in_copy and kind in ("start", "step", "review"):
+                self.stop()
+                return self.finish(None, "spark did not start a sandbox. Stopped this task.")
+            if kind == "step":
                 self.close("failed")
                 self.step(ev)
             elif kind == "output":
@@ -337,7 +468,10 @@ class Turn:
             elif kind == "rc":
                 self.rc(ev)
             elif kind == "note":
-                say(self.s.id, str(ev.get("text") or ""))
+                note = str(ev.get("text") or "")
+                if self.work and note.startswith("done -- "):
+                    self.summary = note[len("done -- "):]
+                say(self.s.id, note)
             elif kind == "review":
                 self.close("failed")
                 self.review(ev)
@@ -346,8 +480,8 @@ class Turn:
                 break
         return self.finish(end)
 
-    def pump_stderr(self):
-        for raw in iter(lambda: self.proc.stderr.readline(LINE_MAX), b""):
+    def pump_stderr(self, stream):
+        for raw in iter(lambda: stream.readline(LINE_MAX), b""):
             line = raw.decode("utf-8", "replace").rstrip("\n")
             self.errs.append(line[:400])
             sys.stderr.write(line + "\n")
@@ -356,9 +490,10 @@ class Turn:
     def finish(self, end, why=None):
         self.close("failed")
         reason = (end or {}).get("reason")
+        succeeded = reason == "done" and end.get("rc") == 0
         for cid in self.reviewed:   # applied only when spark says done
             update(self.s.id, sessionUpdate="tool_call_update", toolCallId=cid,
-                   status="completed" if reason == "done" else "failed")
+                   status="completed" if succeeded else "failed")
         try:
             self.proc.stdin.close()
         except OSError:
@@ -367,6 +502,7 @@ class Turn:
             self.proc.wait(GRACE)
         except subprocess.TimeoutExpired:
             self.stop()
+        self.reader.join(timeout=1)
         if self.timer:
             self.timer.cancel()
         if why:
@@ -376,13 +512,17 @@ class Turn:
                 tail = "\n".join(line for line in self.errs if line.strip())
                 say(self.s.id, "spark stopped without an answer" + (":\n\n" + tail if tail else "."))
         else:
-            say(self.s.id, str(end.get("hint") or ""))
+            hint = str(end.get("hint") or "")
+            self.summary = self.summary or hint
+            say(self.s.id, hint)
         if self.cancelled:
             return "cancelled"
+        self.task_done = succeeded and self.proc.returncode == 0 and self.last_command_ok and not self.discarded
         return STOP.get(reason, "end_turn")
 
     # --- the events -------------------------------------------------------
     def step(self, ev):
+        self.last_command_ok = False
         n, command = ev.get("n"), str(ev.get("command") or "")
         head = [str(ev.get("hint") or "")]
         if ev.get("danger"):
@@ -391,18 +531,22 @@ class Turn:
         if ev.get("proof"):
             head.append("proof: %s" % ev["proof"])
         head = "\n".join(h for h in head if h)
-        cid = "%s-s%s" % (self.tag, n)
+        cid = "%s-s%s" % (self.call_tag, n)
         lines = command.split("\n")
         # a step of several lines (spark 1.70: a here-document) is titled
         # by its first line and shown whole in the call's content, every
         # line, before the question: a client draws a title on one line
         title = command if len(lines) == 1 else "%s   (%d lines)" % (lines[0], len(lines))
         whole = "```sh\n%s\n```" % command if len(lines) > 1 else ""
-        self.call = {"id": cid, "n": n, "head": head, "out": "", "whole": whole}
+        self.call = {"id": cid, "n": n, "head": head, "out": "", "whole": whole,
+                     "terminal": CLIENT.terminal_output}
         fields = {"toolCallId": cid, "title": title, "kind": "execute",
                   "status": "in_progress" if self.sandbox else "pending",
                   "content": self.content(), "rawInput": {"command": command}}
+        if self.call["terminal"]:
+            fields["_meta"] = {"terminal_info": {"terminal_id": cid, "cwd": self.s.cwd}}
         update(self.s.id, sessionUpdate="tool_call", **fields)
+        self.terminal_text("\n".join(t for t in (whole, head) if t) + "\n")
         if self.sandbox or ev.get("danger"):
             # sandboxed: spark runs it, no question. Danger outside the
             # sandbox: spark refuses it itself -- no question to ask.
@@ -416,14 +560,30 @@ class Turn:
         else:                       # skip, or an option this agent never offered
             self.tell("skip")
             self.call["head"] = (head + "\n" if head else "") + "skipped"
+            self.terminal_text("skipped\n")
             self.close("failed")
 
     def content(self):
         c = self.call
+        if c["terminal"]:
+            return [{"type": "terminal", "terminalId": c["id"]}]
         return [block(t) for t in (c.get("whole", ""), c["head"], c["out"]) if t]
+
+    def terminal_text(self, text):
+        # Zed's advertised display-terminal extension: spark still runs
+        # every command. No terminal/create or client-side execution.
+        if self.call and self.call["terminal"] and text:
+            text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+            update(self.s.id, sessionUpdate="tool_call_update", toolCallId=self.call["id"],
+                   _meta={"terminal_output": {"terminal_id": self.call["id"], "data": text}})
 
     def close(self, status, **extra):
         if self.call:
+            if self.call["terminal"]:
+                rc = extra.get("rawOutput", {}).get("rc")
+                extra["_meta"] = {"terminal_exit": {"terminal_id": self.call["id"],
+                                  "exit_code": rc if isinstance(rc, int) and rc >= 0 else None,
+                                  "signal": None}}
             update(self.s.id, sessionUpdate="tool_call_update", toolCallId=self.call["id"],
                    status=status, content=self.content(), **extra)
             self.call = None
@@ -431,10 +591,14 @@ class Turn:
     def output(self, ev):
         if not self.call:
             return
-        out = self.call["out"] + str(ev.get("text") or "")
+        text = str(ev.get("text") or "")
+        out = self.call["out"] + text
         if len(out) > OUT_MAX:
             out = "(earlier output trimmed)\n" + out[-OUT_MAX:]
         self.call["out"] = out
+        if self.call["terminal"]:
+            self.terminal_text(text if len(text) <= OUT_MAX else "(earlier output trimmed)\n" + text[-OUT_MAX:])
+            return
         update(self.s.id, sessionUpdate="tool_call_update", toolCallId=self.call["id"],
                status="in_progress", content=self.content())
 
@@ -442,6 +606,7 @@ class Turn:
         if not self.call:
             return
         rc = ev.get("rc")
+        self.last_command_ok = rc == 0
         if rc != 0:
             self.call["out"] += ("\n" if self.call["out"] else "") + "exit %s" % rc
         self.close("completed" if rc == 0 else "failed", rawOutput={"rc": rc})
@@ -484,34 +649,48 @@ class Turn:
             elif st == "link":
                 rel = "%s -> %s" % (rel, new)
             lines.append(line_of(st, rel, marks))
+        if self.work and any(text != diff["oldText"] for path, text in self.buffers
+                             for diff in diffs if path == diff["path"]):
+            lines.append("The attached editor text differs from the saved file used for this diff.")
         run = ev.get("run")
         content = diffs + ([block("\n".join(lines))] if lines else [])
-        cid = "%s-review" % self.tag
+        cid = "%s-review" % self.call_tag
         fields = {"toolCallId": cid, "kind": "edit", "status": "pending",
                   "title": "the sandbox's changes: %d" % n, "content": content,
                   "locations": where, "rawInput": {"run": run}}
         update(self.s.id, sessionUpdate="tool_call", **fields)
         self.reviewed = [cid]
         if gone:
-            did = "%s-delete" % self.tag
+            did = "%s-delete" % self.call_tag
             update(self.s.id, sessionUpdate="tool_call", toolCallId=did, kind="delete",
                    status="pending", title="delete %d file%s" % (len(gone), "" if len(gone) == 1 else "s"),
                    content=[block("\n".join(gone))], locations=gone_at, rawInput={"run": run})
             self.reviewed.append(did)
         if held:
             # shown before the question: what an Accept will not apply
-            update(self.s.id, sessionUpdate="tool_call", toolCallId="%s-held" % self.tag, kind="other",
+            update(self.s.id, sessionUpdate="tool_call", toolCallId="%s-held" % self.call_tag, kind="other",
                    status="failed", title="held back, never applied: %d" % len(held),
                    content=[block("\n".join(held))], rawInput={"run": run})
-        choice = self.ask(fields, ACCEPT_DISCARD)
+        # Only complete, unmarked text diffs qualify for automatic application.
+        # A command's danger flag also covers ordinary rewrites (sed -i,
+        # redirection). Those ran in the copy; review the resulting changes.
+        ordinary = (self.last_command_ok and bool(diffs)
+                    and len(diffs) == len(files) and not lines
+                    and all(isinstance(f.get("path"), str) and f["path"] and not os.path.isabs(f["path"])
+                            and not {"..", ".git"}.intersection(f["path"].split("/"))
+                            and (not f.get("old") or f["new"]) for f in files))
+        if self.work and ordinary:
+            with self.lock:
+                choice = None if self.cancelled else "accept"
+                self.tell("quit" if choice is None else "accept")
+        else:
+            choice = self.ask(fields, ACCEPT_DISCARD)
+            self.tell({"accept": "accept", None: "quit"}.get(choice, "discard"))
         if choice == "accept":
-            self.tell("accept")
             for c in self.reviewed:
                 update(self.s.id, sessionUpdate="tool_call_update", toolCallId=c, status="in_progress")
-        elif choice is None:
-            self.tell("quit")
-        else:
-            self.tell("discard")
+        elif choice is not None:
+            self.discarded = True
             for c in self.reviewed:
                 update(self.s.id, sessionUpdate="tool_call_update", toolCallId=c, status="failed")
             self.reviewed = []
@@ -539,11 +718,15 @@ def m_initialize(params):
     _, why = find_spark()
     if why:
         raise RpcError(-32603, why)
+    caps = params.get("clientCapabilities")
+    CLIENT.named_plans = isinstance(caps, dict) and isinstance(caps.get("plan"), dict)
+    meta = caps.get("_meta") if isinstance(caps, dict) else None
+    CLIENT.terminal_output = isinstance(meta, dict) and meta.get("terminal_output") is True
     # we speak 1 only: the answer to any other version is 1 (the spec's rule)
     return {"protocolVersion": PROTOCOL,
             "agentCapabilities": {"loadSession": False,
                                   "promptCapabilities": {"image": False, "audio": False,
-                                                         "embeddedContext": False}},
+                                                         "embeddedContext": True}},
             "authMethods": [],
             "agentInfo": {"name": "spark-acp", "title": "spark", "version": VERSION}}
 
@@ -568,8 +751,8 @@ def m_session_new(params):
 
 
 def set_mode(s, mode):
-    if mode not in [m[0] for m in MODES]:
-        raise RpcError(-32602, "no such mode (ask, sandbox)")
+    if mode not in [m[0] for m in s.available]:
+        raise RpcError(-32602, "no such mode (%s)" % ", ".join(m[0] for m in s.available))
     s.mode = mode                   # the next prompt runs this way
 
 
@@ -587,9 +770,8 @@ def m_set_config_option(params):
 
 
 def goal_of(blocks):
-    """The goal: the text blocks' words. A linked or embedded file adds its
-    path (spark reads files itself, on this machine)."""
-    words = []
+    """Keep linked paths and the actual text of an attached editor buffer."""
+    words, buffers, linked_files = [], [], False
     for b in blocks if isinstance(blocks, list) else []:
         if not isinstance(b, dict):
             continue
@@ -602,19 +784,26 @@ def goal_of(blocks):
         elif kind == "resource" and isinstance(b.get("resource"), dict):
             uri = b["resource"].get("uri")
         if isinstance(uri, str):
-            words.append(uri[7:] if uri.startswith("file://") else uri)
-    return "\n".join(w.strip() for w in words if w.strip())
+            path = unquote(urlsplit(uri).path) if uri.startswith("file:///") else uri
+            words.append(path)
+            if kind == "resource" and isinstance(b["resource"].get("text"), str):
+                buffers.append((path, b["resource"]["text"]))
+            elif uri.startswith("file:///"):
+                linked_files = True
+    return "\n".join(w.strip() for w in words if w.strip()), buffers, linked_files
 
 
 def m_prompt(params, rid):
     s = session_of(params)
-    goal = goal_of(params.get("prompt"))
+    goal, buffers, linked_files = goal_of(params.get("prompt"))
     with s.lock:
         if s.turn:
             raise RpcError(-32600, "this session is still running a prompt: one at a time")
         if not goal:
             raise RpcError(-32602, "say what to do: the prompt has no text")
-        turn = s.turn = Turn(s, goal)
+        if "\x00" in goal or any("\x00" in text for _, text in buffers):
+            raise RpcError(-32602, "attach text without null bytes, or link the file")
+        turn = s.turn = Turn(s, goal, buffers, linked_files)
     threading.Thread(target=run_turn, args=(s, turn, rid), daemon=True).start()
 
 
@@ -629,6 +818,8 @@ def run_turn(s, turn, rid):
         turn.stop()
         reply = {"result": {"stopReason": "cancelled" if turn.cancelled else "end_turn"}}
     with s.lock:
+        if turn.work and turn.summary and not turn.cancelled:
+            s.recent = "Previous request: %s\nPrevious reply: %s" % (turn.goal[:750], turn.summary[:750])
         s.turn = None
     send(dict(reply, id=rid))
 
@@ -701,11 +892,12 @@ def leave(signum, frame):
 def main(argv):
     if argv[1:2] in (["-h"], ["--help"], ["help"], ["--version"]):
         # not a session: the only time stdout is not the protocol
-        OUT.write(("spark-acp %s -- spark do, driven by an ACP client\n" % VERSION
+        OUT.write(("spark-acp %s -- spark in your ACP client\n" % VERSION
                    + ("" if argv[1] == "--version" else
                       "\n  toad acp \"spark-acp\"     run it from Toad\n\n"
                       "A client starts it and speaks ACP on its stdin and stdout.\n"
-                      "Needs spark 1.47 or newer (spark do --porcelain).\n")).encode("ascii"))
+                      "Work uses spark steps and spark do --sandbox.\n"
+                      "Ask and Sandbox need spark 1.47 or newer (spark do --porcelain).\n")).encode("ascii"))
         OUT.flush()
         return 0
     for sig in (signal.SIGTERM, signal.SIGHUP):

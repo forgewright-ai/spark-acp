@@ -1,37 +1,35 @@
-# spark-acp -- spark do, in an ACP client
+# spark-acp -- spark in Zed or Toad
 
-spark (https://spark.forgewright.ai) is your own AI on your own machine.
-`spark do` works a task one command at a time. spark-acp puts it in any
-client of the Agent Client Protocol -- Toad in a terminal, Zed in the
-editor: you write the goal, spark proposes each command, and the client
-asks you.
+Open a spark thread in the agent panel and write your request. With a
+spark that provides `spark steps`, the thread starts in **Work**.
 
-    Run / Skip          every command, before it runs
-    Accept / Discard    a sandboxed run's changes, once, at the end
-    Cancel              stops the run
+For example, ask "Add a usage example to the README and run the docs
+tests." spark plans the tasks, shows the checklist in the editor and
+works through it. Commands run in spark's project sandbox. Each task
+can see the previous task's applied files and result. A question can
+get a direct answer. Attached editor text includes unsaved changes.
+A file linked by path refers to the saved file.
+If an edit touches a file whose attached text differs from the disk
+version, Work shows the diff and asks before applying it.
 
-Two modes, picked in the client:
+| Mode | How it works |
+| --- | --- |
+| Work | Runs commands in a sandboxed project copy. Applies ordinary text edits and shows the diffs. Asks before applying deletions, binary changes, permissions or incomplete diffs. |
+| Ask | Proposes commands in the project directory. You choose Run or Skip for each. spark refuses dangerous commands here. |
+| Sandbox | Runs one task in a copy and asks you to Accept or Discard the complete set of changes. |
 
-    ask        the default: you allow or skip every command
-    sandbox    the commands run in a sandboxed copy of the directory --
-               no network, only the copy writable -- and you accept or
-               discard the diffs once, at the end
-
-Outside the sandbox, a command that can destroy data -- or whose
-effect cannot be read from its line -- is refused: spark says so, and
-it runs in a terminal (`spark do`) only. Inside the sandbox it runs in
-the copy, and the diff is the gate: nothing reaches the directory until
-Accept, and Accept applies the changes. A client set to approve on its
-own answers Run and Accept without you.
-
-A command of several lines -- spark 1.70 writes a file with a
-here-document -- is titled by its first line and its line count, and
-shown whole in the call, every line, before you choose.
+Work stops the plan when a task fails, you discard its changes or you
+cancel. Edits already applied by earlier tasks stay in the project.
+An ordinary text rewrite can carry a command's danger mark. In Work,
+the complete diff decides whether to ask; the command ran in the copy.
+If a sandbox cannot start, spark reports the error. An older spark with
+`do --porcelain` opens in Ask and also offers Sandbox.
 
 ## Install
 
 You need spark 1.47 or newer (`spark do -h` names `--porcelain`) and
-python 3.9 or newer.
+python 3.9 or newer. Work also needs `spark steps` and a working spark
+project sandbox. Run `spark steps -h` to check for the planner.
 
 ```sh
 git clone https://github.com/forgewright-ai/spark-acp ~/.local/share/spark-acp
@@ -51,7 +49,7 @@ toad acp "spark-acp"
 ```
 
 Zed: add spark to `agent_servers` in its `settings.json`, then pick it
-in the agent panel:
+in the agent panel and open a new thread:
 
 ```json
 {
@@ -70,15 +68,20 @@ When Zed does not find `spark-acp` on its PATH, give `command` the full
 path (`command -v spark-acp` prints it).
 
 What to ask, and what each answer does: `CHEATSHEET.md`.
+Zed's command cards show the output in a terminal display. spark still
+runs the commands; the editor only displays their output and exit status.
 
 ## What leaves this machine
 
-spark-acp sends nothing itself: it starts `spark do --porcelain` in the
-session's directory with your goal as its words, and hands your answers
-to spark. What reaches the AI is spark's to say (its README): the goal,
-the directory's path, each command's output with its secret-shaped spans
-held back. An MCP server a client offers is never started -- spark's
-tools are the programs on this machine.
+spark-acp communicates over the client's local pipes and starts only spark.
+spark uses the model endpoint you configured. Work sends the request,
+attached text and a bounded excerpt of the last request and reply in
+that thread to `spark steps`. Long requests go directly to `spark do`
+with their attached text. For each planned task, `spark do` receives
+its goal, the original request, attached text and the previous task's
+result. Its usual rules for sending the directory path and filtered
+command output apply.
+Client-supplied MCP servers are ignored.
 
 ## Contributing
 

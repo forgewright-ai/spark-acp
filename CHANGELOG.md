@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.2.0
+
+- Work is the default for a spark with `steps`. Zed and other ACP clients
+  see the task checklist, command output and edits. Work applies
+  ordinary text diffs from the sandbox, asks about other changes and
+  stops on a failed or discarded task. Ask and Sandbox remain available.
+- Attached text includes the editor's supplied buffer. Work retains a
+  bounded excerpt of the previous request and reply within its session.
+- Work no longer asks about an ordinary text diff solely because the
+  sandboxed command was a marked rewrite, such as sed -i or redirection.
+  Deletions and other changes still need review.
+- Each planned task keeps the original request's constraints, even when
+  the planner shortens its goal.
+- Zed command cards show output and exit status through its advertised
+  terminal display support. spark still runs the commands in its sandbox;
+  clients without that support keep the text output.
+
 ## 1.1.0
 
 - A step of several lines (spark 1.70: a here-document that writes a
