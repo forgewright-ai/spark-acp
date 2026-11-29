@@ -41,6 +41,10 @@ from its line) is refused outside the sandbox: run `spark do` in a
 terminal for that one. In the sandbox it runs in the copy, the diff is
 the gate, and Accept applies it. A client set to approve on its own
 answers Run and Accept without you.
+In Work, a command's danger mark alone does not ask for approval:
+ordinary text diffs apply; deletions and other changes need review.
+Python bytecode files need review too. `python3 -B -m unittest -v`
+runs tests without creating them.
 
 The review marks what a diff cannot show
 

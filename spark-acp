@@ -102,6 +102,7 @@ class Client:
     def __init__(self):
         self.lock, self.next, self.waiting = threading.Lock(), 0, {}
         self.named_plans = False
+        self.terminal_output = False
 
     def pending(self):
         with self.lock:
@@ -349,6 +350,9 @@ class Turn:
         return "end_turn"
 
     def with_context(self, goal, previous=""):
+        if self.work and goal != self.goal:
+            goal += ("\n\nCarry out only the task above. Original request "
+                     "(context and constraints for this task):\n" + self.goal)
         if self.context:
             goal += "\n\n" + self.context
         if previous:
@@ -425,7 +429,6 @@ class Turn:
         self.task_done = False
         self.last_command_ok = False
         self.discarded = False
-        self.danger = False
         self.summary = ""
         self.reviewed = []
         self.started_in_copy = False
@@ -523,7 +526,6 @@ class Turn:
         n, command = ev.get("n"), str(ev.get("command") or "")
         head = [str(ev.get("hint") or "")]
         if ev.get("danger"):
-            self.danger = True
             head.append("can destroy data -- " + ("it runs in the copy; the diff is the gate"
                         if self.sandbox else "spark refuses it outside the sandbox"))
         if ev.get("proof"):
@@ -536,11 +538,15 @@ class Turn:
         # line, before the question: a client draws a title on one line
         title = command if len(lines) == 1 else "%s   (%d lines)" % (lines[0], len(lines))
         whole = "```sh\n%s\n```" % command if len(lines) > 1 else ""
-        self.call = {"id": cid, "n": n, "head": head, "out": "", "whole": whole}
+        self.call = {"id": cid, "n": n, "head": head, "out": "", "whole": whole,
+                     "terminal": CLIENT.terminal_output}
         fields = {"toolCallId": cid, "title": title, "kind": "execute",
                   "status": "in_progress" if self.sandbox else "pending",
                   "content": self.content(), "rawInput": {"command": command}}
+        if self.call["terminal"]:
+            fields["_meta"] = {"terminal_info": {"terminal_id": cid, "cwd": self.s.cwd}}
         update(self.s.id, sessionUpdate="tool_call", **fields)
+        self.terminal_text("\n".join(t for t in (whole, head) if t) + "\n")
         if self.sandbox or ev.get("danger"):
             # sandboxed: spark runs it, no question. Danger outside the
             # sandbox: spark refuses it itself -- no question to ask.
@@ -554,14 +560,30 @@ class Turn:
         else:                       # skip, or an option this agent never offered
             self.tell("skip")
             self.call["head"] = (head + "\n" if head else "") + "skipped"
+            self.terminal_text("skipped\n")
             self.close("failed")
 
     def content(self):
         c = self.call
+        if c["terminal"]:
+            return [{"type": "terminal", "terminalId": c["id"]}]
         return [block(t) for t in (c.get("whole", ""), c["head"], c["out"]) if t]
+
+    def terminal_text(self, text):
+        # Zed's advertised display-terminal extension: spark still runs
+        # every command. No terminal/create or client-side execution.
+        if self.call and self.call["terminal"] and text:
+            text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+            update(self.s.id, sessionUpdate="tool_call_update", toolCallId=self.call["id"],
+                   _meta={"terminal_output": {"terminal_id": self.call["id"], "data": text}})
 
     def close(self, status, **extra):
         if self.call:
+            if self.call["terminal"]:
+                rc = extra.get("rawOutput", {}).get("rc")
+                extra["_meta"] = {"terminal_exit": {"terminal_id": self.call["id"],
+                                  "exit_code": rc if isinstance(rc, int) and rc >= 0 else None,
+                                  "signal": None}}
             update(self.s.id, sessionUpdate="tool_call_update", toolCallId=self.call["id"],
                    status=status, content=self.content(), **extra)
             self.call = None
@@ -569,10 +591,14 @@ class Turn:
     def output(self, ev):
         if not self.call:
             return
-        out = self.call["out"] + str(ev.get("text") or "")
+        text = str(ev.get("text") or "")
+        out = self.call["out"] + text
         if len(out) > OUT_MAX:
             out = "(earlier output trimmed)\n" + out[-OUT_MAX:]
         self.call["out"] = out
+        if self.call["terminal"]:
+            self.terminal_text(text if len(text) <= OUT_MAX else "(earlier output trimmed)\n" + text[-OUT_MAX:])
+            return
         update(self.s.id, sessionUpdate="tool_call_update", toolCallId=self.call["id"],
                status="in_progress", content=self.content())
 
@@ -646,7 +672,9 @@ class Turn:
                    status="failed", title="held back, never applied: %d" % len(held),
                    content=[block("\n".join(held))], rawInput={"run": run})
         # Only complete, unmarked text diffs qualify for automatic application.
-        ordinary = (self.last_command_ok and not self.danger and bool(diffs)
+        # A command's danger flag also covers ordinary rewrites (sed -i,
+        # redirection). Those ran in the copy; review the resulting changes.
+        ordinary = (self.last_command_ok and bool(diffs)
                     and len(diffs) == len(files) and not lines
                     and all(isinstance(f.get("path"), str) and f["path"] and not os.path.isabs(f["path"])
                             and not {"..", ".git"}.intersection(f["path"].split("/"))
@@ -692,6 +720,8 @@ def m_initialize(params):
         raise RpcError(-32603, why)
     caps = params.get("clientCapabilities")
     CLIENT.named_plans = isinstance(caps, dict) and isinstance(caps.get("plan"), dict)
+    meta = caps.get("_meta") if isinstance(caps, dict) else None
+    CLIENT.terminal_output = isinstance(meta, dict) and meta.get("terminal_output") is True
     # we speak 1 only: the answer to any other version is 1 (the spec's rule)
     return {"protocolVersion": PROTOCOL,
             "agentCapabilities": {"loadSession": False,

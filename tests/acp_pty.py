@@ -94,7 +94,7 @@ if args[0] == "steps":
     elif goal == "oversized reply":
         print("x" * 70000)
         sys.exit(0)
-    elif goal in ("delete file", "failed task", "outside sandbox", "binary change"):
+    elif goal in ("delete file", "failed task", "outside sandbox", "binary change", "rewrite text"):
         steps[0]["arguments"]["goal"] = goal
     emit(answer=answer, steps=steps, refused=refused)
     sys.exit(0)
@@ -105,17 +105,19 @@ if "crash" in goal:
     sys.stderr.write("spark do -- STUB-CRASH the sandbox needs a project directory\n")
     sys.exit(2)
 emit(ev="start", thread="th1", sandbox=sandbox and goal != "outside sandbox", run="r1" if sandbox else None)
-if goal.startswith(("edit text", "delete file", "check result", "failed task", "binary change", "question about file")):
-    emit(ev="step", n=1, command="test -f example.txt", hint="check file", danger=False, proof=None)
+if goal.startswith(("edit text", "rewrite text", "delete file", "check result", "failed task", "binary change", "question about file")):
+    rewrite = goal == "rewrite text"
+    emit(ev="step", n=1, command="sed -i 's/before/after/' example.txt" if rewrite else "test -f example.txt",
+         hint="rewrite file" if rewrite else "check file", danger=rewrite, proof=None)
     rc = int(goal == "failed task" or (goal.startswith("check result") and not os.path.isfile("example.txt")))
     emit(ev="rc", n=1, rc=rc)
-    if goal.startswith(("edit text", "delete file", "binary change")):
+    if goal.startswith(("edit text", "rewrite text", "delete file", "binary change")):
         file = entry("example.txt", "deleted" if goal == "delete file" else "changed", "before", "after")
         if goal == "binary change":
             file = entry("asset.bin", "binary", None, None)
         emit(ev="review", run="r1", files=[file])
         choice = wait()
-        if goal.startswith("edit text") and choice == "accept":
+        if goal.startswith(("edit text", "rewrite text")) and choice == "accept":
             with open("example.txt", "w") as f:
                 f.write("after")
     emit(ev="end", reason="done", rc=rc, hint="task finished")
@@ -393,6 +395,15 @@ def main():
         argv = of(stub_log(), "argv")
         ok(len(argv) == 2 and argv[1][:4] == ["do", "--porcelain", "--sandbox", "--"] and
            "Your answer." not in said(up), "Work: a linked file is inspected before answering")
+        _, _, _ = work("edit and verify using GNU tools")
+        argv = of(stub_log(), "argv")
+        ok(len(argv) == 3 and all("edit and verify using GNU tools" in v[-1] for v in argv[1:]),
+           "Work: every planned task keeps the original request's constraints", argv)
+        _, up, asks = work("rewrite text", answer=picks("accept"))
+        rows = stub_log()
+        ok(not asks and of(rows, "stdin") == ["accept"] and
+           [e["status"] for e in kinds(up, "plan")[-1]["entries"]] == ["completed", "completed"],
+           "Work: a marked rewrite with ordinary text diffs applies without asking")
         for bad in ("bad plan", "refused plan", "oversized reply"):
             _, up, _ = work(bad)
             ok("plan" in said(up) and len(of(stub_log(), "argv")) == 1 and not kinds(up, "tool_call"),
@@ -447,6 +458,34 @@ def main():
            "block: every line rides in the call's content before the question", texts)
         ok(calls and calls[0].get("rawInput") == {"command": "cat > s.sh <<'EOF'\necho hi\nEOF\nsh s.sh"},
            "block: rawInput holds the whole block", calls[:1])
+
+        # Zed renders execute output through its display-only terminals.
+        a.call("initialize", {"protocolVersion": 1, "clientCapabilities": {
+            "_meta": {"terminal_output": True}}})
+        _, up, asks = a.call("session/prompt", {"sessionId": sid, "prompt": [
+            {"type": "text", "text": "blockstep: write a script"}]}, answer=picks("run"))
+        before_ask = up[:asks[0]["_at"]]
+        shown = "".join(u["update"].get("_meta", {}).get("terminal_output", {}).get("data", "")
+                        for u in before_ask).replace("\r\n", "\n")
+        ok("cat > s.sh <<'EOF'\necho hi\nEOF\nsh s.sh" in shown,
+           "terminal: every command line is visible before permission")
+        _, up, _ = a.call("session/prompt", {"sessionId": sid, "prompt": [
+            {"type": "text", "text": "plain: tidy the files"}]}, answer=picks("run", "skip", "run"))
+        calls, ups = kinds(up, "tool_call"), kinds(up, "tool_call_update")
+        ok(len(calls) == 3 and all(c.get("content") == [{"type": "terminal", "terminalId": c["toolCallId"]}]
+           and c.get("_meta", {}).get("terminal_info") == {"terminal_id": c["toolCallId"], "cwd": proj}
+           for c in calls), "terminal: each call creates its own display in the project")
+        chunks = [u.get("_meta", {}).get("terminal_output", {}) for u in ups]
+        output = "".join(c.get("data", "") for c in chunks
+                         if calls and c.get("terminal_id") == calls[0]["toolCallId"]).replace("\r\n", "\n")
+        ok(output.count("a.txt\nb.txt\n") == 1,
+           "terminal: output chunks append once, without replaying earlier output", output)
+        exits = [u.get("_meta", {}).get("terminal_exit") for u in ups]
+        exits = [e for e in exits if e]
+        ok([e.get("exit_code") for e in exits] == [0, None, 1]
+           and [e.get("terminal_id") for e in exits] == [c["toolCallId"] for c in calls],
+           "terminal: success, skip and failure all finish the matching display", exits)
+        a.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
 
         # -- a plain run: run, skip, a failing step ----------------------
         stub_log()

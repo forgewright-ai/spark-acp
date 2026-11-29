@@ -20,6 +20,8 @@ version, Work shows the diff and asks before applying it.
 
 Work stops the plan when a task fails, you discard its changes or you
 cancel. Edits already applied by earlier tasks stay in the project.
+An ordinary text rewrite can carry a command's danger mark. In Work,
+the complete diff decides whether to ask; the command ran in the copy.
 If a sandbox cannot start, spark reports the error. An older spark with
 `do --porcelain` opens in Ask and also offers Sandbox.
 
@@ -66,6 +68,8 @@ When Zed does not find `spark-acp` on its PATH, give `command` the full
 path (`command -v spark-acp` prints it).
 
 What to ask, and what each answer does: `CHEATSHEET.md`.
+Zed's command cards show the output in a terminal display. spark still
+runs the commands; the editor only displays their output and exit status.
 
 ## What leaves this machine
 
@@ -74,8 +78,9 @@ spark uses the model endpoint you configured. Work sends the request,
 attached text and a bounded excerpt of the last request and reply in
 that thread to `spark steps`. Long requests go directly to `spark do`
 with their attached text. For each planned task, `spark do` receives
-its goal, attached text and the previous task's result. Its usual rules
-for sending the directory path and filtered command output apply.
+its goal, the original request, attached text and the previous task's
+result. Its usual rules for sending the directory path and filtered
+command output apply.
 Client-supplied MCP servers are ignored.
 
 ## Contributing
