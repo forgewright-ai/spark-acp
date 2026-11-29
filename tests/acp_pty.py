@@ -65,6 +65,10 @@ def wait():
     return word
 
 args = sys.argv[1:]
+if args[:2] == ["steps", "-h"]:
+    if not os.environ.get("STUB_NO_STEPS"):
+        print("spark steps --about TEXT -- GOAL")
+    sys.exit(0)
 if args[:2] == ["do", "-h"]:
     time.sleep(float(os.environ.get("STUB_SLOW_H") or 0))
     print("spark do -- a task, step by step")
@@ -75,14 +79,48 @@ rec("argv", args)
 rec("cwd", os.getcwd())
 rec("pid", os.getpid())
 sandbox, goal = "--sandbox" in args, args[-1]
+if args[0] == "steps":
+    rec("tools", json.load(sys.stdin))
+    if goal == "wait for planner":
+        time.sleep(60)
+    steps = [{"name": "project_task", "arguments": {"goal": g}} for g in ("edit text", "check result")]
+    answer, refused = "", []
+    if goal.startswith("question"):
+        answer, steps = "Your answer.", []
+    elif goal == "bad plan":
+        steps[1]["name"] = "unlisted"
+    elif goal == "refused plan":
+        refused = ["unavailable tool"]
+    elif goal == "oversized reply":
+        print("x" * 70000)
+        sys.exit(0)
+    elif goal in ("delete file", "failed task", "outside sandbox", "binary change"):
+        steps[0]["arguments"]["goal"] = goal
+    emit(answer=answer, steps=steps, refused=refused)
+    sys.exit(0)
 if "refuseall" in goal:
     emit(ev="end", reason="refused", hint="STUB-REFUSED-RUN the sandbox needs a project directory", rc=2)
     sys.exit(2)
 if "crash" in goal:
     sys.stderr.write("spark do -- STUB-CRASH the sandbox needs a project directory\n")
     sys.exit(2)
-emit(ev="start", thread="th1", sandbox=sandbox, run="r1" if sandbox else None)
-if "plain" in goal:
+emit(ev="start", thread="th1", sandbox=sandbox and goal != "outside sandbox", run="r1" if sandbox else None)
+if goal.startswith(("edit text", "delete file", "check result", "failed task", "binary change", "question about file")):
+    emit(ev="step", n=1, command="test -f example.txt", hint="check file", danger=False, proof=None)
+    rc = int(goal == "failed task" or (goal.startswith("check result") and not os.path.isfile("example.txt")))
+    emit(ev="rc", n=1, rc=rc)
+    if goal.startswith(("edit text", "delete file", "binary change")):
+        file = entry("example.txt", "deleted" if goal == "delete file" else "changed", "before", "after")
+        if goal == "binary change":
+            file = entry("asset.bin", "binary", None, None)
+        emit(ev="review", run="r1", files=[file])
+        choice = wait()
+        if goal.startswith("edit text") and choice == "accept":
+            with open("example.txt", "w") as f:
+                f.write("after")
+    emit(ev="end", reason="done", rc=rc, hint="task finished")
+    sys.exit(rc)
+elif "plain" in goal:
     emit(ev="step", n=1, command="ls", hint="list the files", danger=False, proof=None)
     if wait() == "run":
         emit(ev="output", n=1, text="a.txt\n")
@@ -296,8 +334,8 @@ def main():
         res = (r or {}).get("result") or {}
         ok(res.get("protocolVersion") == 1, "initialize: protocolVersion 1")
         ok(res.get("agentCapabilities") == {"loadSession": False, "promptCapabilities":
-                                            {"image": False, "audio": False, "embeddedContext": False}},
-           "initialize: loadSession false, text prompts only", res.get("agentCapabilities"))
+                                            {"image": False, "audio": False, "embeddedContext": True}},
+           "initialize: embedded text is supported", res.get("agentCapabilities"))
         ok(res.get("authMethods") == [], "initialize: no auth methods")
         info = res.get("agentInfo") or {}
         ok(info.get("name") == "spark-acp" and info.get("title") == "spark" and info.get("version"),
@@ -314,16 +352,89 @@ def main():
         sid = res.get("sessionId")
         ok(isinstance(sid, str) and sid, "session/new: a sessionId")
         modes = res.get("modes") or {}
-        ok(modes.get("currentModeId") == "ask"
-           and [m["id"] for m in modes.get("availableModes", [])] == ["ask", "sandbox"],
-           "session/new: modes ask (current) and sandbox", modes)
+        ok(modes.get("currentModeId") == "work"
+           and [m["id"] for m in modes.get("availableModes", [])] == ["work", "ask", "sandbox"],
+           "session/new: Work is the default with a steps-capable spark", modes)
         cfg = (res.get("configOptions") or [{}])[0]
         ok(cfg.get("id") == "mode" and cfg.get("category") == "mode" and cfg.get("type") == "select"
-           and cfg.get("currentValue") == "ask", "session/new: the same choice as a config option", cfg)
+           and cfg.get("currentValue") == "work", "session/new: the same choice as a config option", cfg)
         for bad, why in (("relative/dir", "a relative cwd"), (os.path.join(proj, "nope"), "a missing cwd")):
             r, _, _ = a.call("session/new", {"cwd": bad, "mcpServers": []})
             ok(((r or {}).get("error") or {}).get("code") == -32602, "session/new: %s is refused" % why)
 
+        def work(goal, answer=None, extra=()):
+            return a.call("session/prompt", {"sessionId": sid, "prompt": [
+                {"type": "text", "text": goal}, *extra]}, answer=answer)
+
+        stub_log()
+        r, up, asks = work("edit and verify")
+        rows = stub_log()
+        plans = kinds(up, "plan")
+        statuses = [[e["status"] for e in p["entries"]] for p in plans]
+        ok(statuses == [["pending", "pending"], ["in_progress", "pending"], ["completed", "pending"],
+                        ["completed", "in_progress"], ["completed", "completed"]], "Work: full checklist as tasks run", statuses)
+        argv = of(rows, "argv")
+        ok(argv[0] == ["steps", "--", "edit and verify"] and len(argv) == 3
+           and all(v[:4] == ["do", "--porcelain", "--sandbox", "--"] for v in argv[1:])
+           and "task finished" in argv[2][-1] and of(rows, "stdin") == ["accept"] and not asks,
+           "Work: commands run in copies, text edits apply, the next task receives the result", argv)
+        with open(os.path.join(proj, "example.txt")) as f:
+            ok(f.read() == "after", "Work: the accepted fixture edit reaches the project")
+        calls = kinds(up, "tool_call")
+        ok(len({c["toolCallId"] for c in calls}) == len(calls) == 3, "Work: tool ids remain unique across the plan")
+        r, up, asks = work("question about this", extra=[{"type": "resource", "resource": {
+            "uri": "file:///tmp/unsaved%20file", "text": "current buffer contents", "mimeType": "text/plain"}}])
+        argv = of(stub_log(), "argv")
+        ok("Your answer." in said(up) and len(argv) == 1 and argv[0][0] == "steps"
+           and "current buffer contents" in argv[0][2] and "edit and verify" in argv[0][2]
+           and "/tmp/unsaved file" in argv[0][-1] and not asks, "Work: answers, editor text and follow-up context", argv)
+        _, up, _ = work("question about file", extra=[{"type": "resource_link", "name": "example.txt",
+                             "uri": "file://" + proj + "/example.txt"}])
+        argv = of(stub_log(), "argv")
+        ok(len(argv) == 2 and argv[1][:4] == ["do", "--porcelain", "--sandbox", "--"] and
+           "Your answer." not in said(up), "Work: a linked file is inspected before answering")
+        for bad in ("bad plan", "refused plan", "oversized reply"):
+            _, up, _ = work(bad)
+            ok("plan" in said(up) and len(of(stub_log(), "argv")) == 1 and not kinds(up, "tool_call"),
+               "Work: no part of " + bad + " runs")
+        _, up, asks = work("delete file", answer=picks("discard"))
+        ok(len(asks) == 1 and of(stub_log(), "stdin") == ["discard"] and
+           [e["status"] for e in kinds(up, "plan")[-1]["entries"]] == ["pending", "pending"],
+           "Work: a deletion needs review, discarding keeps subsequent tasks pending")
+        _, _, asks = work("binary change", answer=picks("discard"))
+        ok(len(asks) == 1 and of(stub_log(), "stdin") == ["discard"], "Work: binary changes need a review")
+        _, up, asks = work("edit text", answer=picks("discard"), extra=[{"type": "resource", "resource": {
+            "uri": "file://" + proj + "/example.txt", "text": "unsaved edit", "mimeType": "text/plain"}}])
+        ok(len(asks) == 1 and of(stub_log(), "stdin") == ["discard"] and
+           "differs from the saved file" in json.dumps(asks[0]["params"]["toolCall"]["content"]),
+           "Work: an edit based on different editor text needs review")
+        for bad in ("failed task", "outside sandbox"):
+            _, up, _ = work(bad)
+            ok(len(of(stub_log(), "argv")) == 2 and
+               [e["status"] for e in kinds(up, "plan")[-1]["entries"]] == ["pending", "pending"],
+               "Work: stops at " + bad)
+        a.call("initialize", {"protocolVersion": 1, "clientCapabilities": {"plan": {}}})
+        _, up, _ = work("edit and verify")
+        plans = kinds(up, "plan_update")
+        ok(plans and len({p["plan"]["planId"] for p in plans}) == 1 and all(p["plan"]["type"] == "items" for p in plans)
+           and not kinds(up, "plan"), "Work: identified checklist when advertised")
+        stub_log()
+        a.next += 1
+        planning = a.next
+        a.write({"id": planning, "method": "session/prompt", "params": {"sessionId": sid,
+                "prompt": [{"type": "text", "text": "wait for planner"}]}})
+        end = time.monotonic() + 5
+        while time.monotonic() < end:
+            with open(log) as f:
+                if '"tools"' in f.read():
+                    break
+            time.sleep(0.02)
+        a.write({"method": "session/cancel", "params": {"sessionId": sid}})
+        r, up, _ = a.until(planning)
+        rows = stub_log()
+        ok(((r or {}).get("result") or {}).get("stopReason") == "cancelled" and len(of(rows, "argv")) == 1
+           and gone(of(rows, "pid")[0]), "Work: cancelling during planning stops the planner and starts no task")
+        a.call("session/set_mode", {"sessionId": sid, "modeId": "ask"})
         # -- a step of several lines: titled by its head, shown whole -----
         stub_log()
         r, up, asks = a.call("session/prompt", {"sessionId": sid, "prompt": [
@@ -599,6 +710,15 @@ def main():
         ok(not a.bad, "stdout carried nothing but JSON-RPC", a.bad[:3])
         time.sleep(0.5)
         ok(not os.path.exists(marker), "the offered MCP server was never started")
+
+        b = Agent(env(STUB_NO_STEPS="1"))
+        b.call("initialize", {"protocolVersion": 1})
+        r, _, _ = b.call("session/new", {"cwd": proj, "mcpServers": []})
+        old_modes = r["result"]["modes"]
+        ok(old_modes["currentModeId"] == "ask" and
+           [m["id"] for m in old_modes["availableModes"]] == ["ask", "sandbox"],
+           "a spark without steps keeps Ask and Sandbox")
+        b.close()
 
         # -- a spark without --porcelain, and no spark at all ------------
         for extra, what, word in (({"STUB_OLD": "1"}, "a spark without --porcelain", "1.47"),

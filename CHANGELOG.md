@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Work is the default for a spark with `steps`. Zed and other ACP clients
+  see the task checklist, command output and edits. Work applies
+  ordinary text diffs from the sandbox, asks about other changes and
+  stops on a failed or discarded task. Ask and Sandbox remain available.
+- Attached text includes the editor's supplied buffer. Work retains a
+  bounded excerpt of the previous request and reply within its session.
+
 ## 1.1.0
 
 - A step of several lines (spark 1.70: a here-document that writes a
