@@ -9,7 +9,7 @@ spark-acp's own code is MIT (`LICENSE`).
 - Toad -- https://github.com/batrachianai/toad -- AGPL-3.0 (commercial
   licenses offered). A terminal client of the protocol: `toad acp
   "spark-acp"`. Nothing of Toad's is shipped here.
-- spark -- https://github.com/forgewright-ai/spark -- MIT. The verb
+- spark -- https://github.com/forgewright-ai/sk -- MIT. The verb
   spark-acp calls (`spark do --porcelain`).
 
 Built with Claude.
